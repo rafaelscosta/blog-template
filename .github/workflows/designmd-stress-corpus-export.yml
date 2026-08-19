@@ -14,7 +14,7 @@ permissions:
 jobs:
   export:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Assemble reproducible public corpus
         shell: bash
@@ -94,10 +94,115 @@ jobs:
           print(f"Prepared {len(rows)} DESIGN.md files")
           PY
 
-      - name: Upload corpus
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Probe with official @google/design.md 0.4.0 parser
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p official-probe
+          cd official-probe
+          npm init -y >/dev/null
+          npm install --no-save --ignore-scripts @google/design.md@0.4.0 >/dev/null
+          cat > probe.mjs <<'JS'
+          import { createHash } from 'node:crypto';
+          import { readdir, readFile, writeFile } from 'node:fs/promises';
+          import { resolve, relative } from 'node:path';
+          import { performance } from 'node:perf_hooks';
+          import { lint } from '@google/design.md/linter';
+
+          const root = resolve('../bundle');
+          const walk = async (directory) => {
+            const out = [];
+            for (const entry of await readdir(directory, { withFileTypes: true })) {
+              const full = resolve(directory, entry.name);
+              if (entry.isDirectory()) out.push(...await walk(full));
+              else if (entry.name === 'DESIGN.md') out.push(full);
+            }
+            return out;
+          };
+          const percentile = (values, p) => {
+            if (!values.length) return 0;
+            const sorted = [...values].sort((a, b) => a - b);
+            return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p / 100) - 1))];
+          };
+          const files = (await walk(root)).sort();
+          const results = [];
+          for (const file of files) {
+            const source = await readFile(file, 'utf8');
+            const started = performance.now();
+            try {
+              const report = lint(source);
+              const counts = {
+                colors: report.designSystem.colors.size,
+                typography: report.designSystem.typography.size,
+                spacing: report.designSystem.spacing.size,
+                rounded: report.designSystem.rounded.size,
+                components: report.designSystem.components.size,
+              };
+              results.push({
+                path: relative(root, file).replaceAll('\\\\', '/'),
+                sourceBytes: Buffer.byteLength(source),
+                sourceSha256: createHash('sha256').update(source).digest('hex'),
+                status: 'completed',
+                durationMs: Number((performance.now() - started).toFixed(3)),
+                summary: report.summary,
+                counts,
+                tokenized: Object.values(counts).some((value) => value > 0),
+                sections: report.sections.length,
+                findingCodes: report.findings.reduce((acc, finding) => {
+                  const code = finding.rule || finding.severity || 'unknown';
+                  acc[code] = (acc[code] || 0) + 1;
+                  return acc;
+                }, {}),
+              });
+            } catch (error) {
+              results.push({
+                path: relative(root, file).replaceAll('\\\\', '/'),
+                sourceBytes: Buffer.byteLength(source),
+                sourceSha256: createHash('sha256').update(source).digest('hex'),
+                status: 'threw',
+                durationMs: Number((performance.now() - started).toFixed(3)),
+                error: { name: error?.name || 'Error', message: error?.message || String(error) },
+              });
+            }
+          }
+          const timings = results.map((row) => row.durationMs);
+          const findingFrequency = {};
+          for (const row of results) for (const [code, count] of Object.entries(row.findingCodes || {})) findingFrequency[code] = (findingFrequency[code] || 0) + count;
+          const report = {
+            schemaVersion: '1',
+            parser: '@google/design.md',
+            parserVersion: '0.4.0',
+            node: process.version,
+            generatedAt: new Date().toISOString(),
+            summary: {
+              files: results.length,
+              completed: results.filter((row) => row.status === 'completed').length,
+              threw: results.filter((row) => row.status === 'threw').length,
+              errorFiles: results.filter((row) => row.summary?.errors > 0).length,
+              warningFiles: results.filter((row) => row.summary?.warnings > 0).length,
+              tokenized: results.filter((row) => row.tokenized).length,
+              documentationOnly: results.filter((row) => row.status === 'completed' && !row.tokenized).length,
+              p50Ms: Number(percentile(timings, 50).toFixed(3)),
+              p95Ms: Number(percentile(timings, 95).toFixed(3)),
+              maxMs: Number(Math.max(...timings, 0).toFixed(3)),
+            },
+            findingFrequency,
+            results,
+          };
+          await writeFile('../bundle/OFFICIAL-PARSER-REPORT.json', JSON.stringify(report, null, 2) + '\n');
+          console.log(JSON.stringify(report.summary));
+          JS
+          node probe.mjs
+
+      - name: Upload corpus and official parser report
         uses: actions/upload-artifact@v4
         with:
-          name: designmd-public-stress-corpus
+          name: designmd-public-stress-corpus-official-probe
           path: bundle
           if-no-files-found: error
           compression-level: 9
