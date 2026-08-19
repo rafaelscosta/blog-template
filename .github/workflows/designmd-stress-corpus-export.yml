@@ -1,0 +1,104 @@
+name: DESIGN.md stress corpus export
+
+on:
+  push:
+    branches:
+      - tmp/designmd-stress-corpus-20260819
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Assemble reproducible public corpus
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bundle/community/voltagent bundle/official/google bundle/repository-native
+
+          VOLTAGENT_COMMIT="8147538b4226ae41e2487a9179e3bcc1f68e8554"
+          GOOGLE_COMMIT="9bf8eae67128b6cc55ad9bf86665767deb4c11cd"
+
+          curl -fsSL "https://github.com/VoltAgent/awesome-design-md/archive/${VOLTAGENT_COMMIT}.tar.gz" -o voltagent.tar.gz
+          tar -xzf voltagent.tar.gz
+          VOLTAGENT_ROOT="awesome-design-md-${VOLTAGENT_COMMIT}"
+          find "$VOLTAGENT_ROOT/design-md" -mindepth 2 -maxdepth 2 -name DESIGN.md -print0 \
+            | while IFS= read -r -d '' file; do
+                brand="$(basename "$(dirname "$file")")"
+                mkdir -p "bundle/community/voltagent/$brand"
+                cp "$file" "bundle/community/voltagent/$brand/DESIGN.md"
+              done
+          cp "$VOLTAGENT_ROOT/README.md" bundle/community/voltagent/README.md
+          cp "$VOLTAGENT_ROOT/LICENSE" bundle/community/voltagent/LICENSE
+
+          for example in atmospheric-glass paws-and-paths totality-festival; do
+            mkdir -p "bundle/official/google/$example"
+            curl -fsSL "https://raw.githubusercontent.com/google-labs-code/design.md/${GOOGLE_COMMIT}/examples/${example}/DESIGN.md" \
+              -o "bundle/official/google/$example/DESIGN.md"
+          done
+
+          fetch_native() {
+            local id="$1" repo="$2" commit="$3" path="$4"
+            mkdir -p "bundle/repository-native/$id"
+            curl -fsSL "https://raw.githubusercontent.com/${repo}/${commit}/${path}" \
+              -o "bundle/repository-native/$id/DESIGN.md"
+          }
+
+          fetch_native nvidia-elements NVIDIA/elements 4d93214dcf0ebfb5bd005e985ebd98b984ae19a1 DESIGN.md
+          fetch_native exceptionless exceptionless/Exceptionless 24d6ad72a6659eec918c4655b531c099208912da DESIGN.md
+          fetch_native microsoft-constellation microsoft/github-constellation-software 5bc705b0f94bb8d9a641b178c02c3dc03b5b584e DESIGN.md
+          fetch_native harness-canary harness/canary 096f1cf04afd24d5852cb0a888c9c093c09ce90f DESIGN.md
+          fetch_native reablocks reaviz/reablocks f53a7bf5cc477ff5a8e0e895ed1a384bbf345de3 DESIGN.md
+          fetch_native bitcoin-keeper KeeperCommunity/bitcoin-keeper 3a7b53cc6caa144bd8988f76aa32482c92ee44c2 DESIGN.md
+          fetch_native openmates glowingkitty/OpenMates d5e4c327577b36db82e5fa7c5b3840577c34fd5d DESIGN.md
+          fetch_native reearth-terrain reearth/reearth-terrain 7a06c0e1538327ae109ed1732a798691aaf06604 DESIGN.md
+          fetch_native casa rubyforgood/casa 8e893b17cea2e40898c2bcf719f022c30a92646a design.md
+
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          root = Path('bundle')
+          rows = []
+          for path in sorted(root.rglob('DESIGN.md')):
+              data = path.read_bytes()
+              rel = path.relative_to(root).as_posix()
+              parts = rel.split('/')
+              rows.append({
+                  'path': rel,
+                  'bytes': len(data),
+                  'lines': data.count(b'\n') + 1,
+                  'sha256': hashlib.sha256(data).hexdigest(),
+                  'provenanceClass': parts[0],
+                  'sourceFamily': parts[1] if len(parts) > 2 else '',
+              })
+          manifest = {
+              'schemaVersion': '1',
+              'generatedBy': 'temporary GitHub Actions corpus exporter',
+              'sources': {
+                  'VoltAgent/awesome-design-md': '8147538b4226ae41e2487a9179e3bcc1f68e8554',
+                  'google-labs-code/design.md': '9bf8eae67128b6cc55ad9bf86665767deb4c11cd',
+                  'repositoryNativeFiles': 'commits encoded in workflow source',
+              },
+              'count': len(rows),
+              'files': rows,
+          }
+          (root / 'CORPUS-MANIFEST.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+          (root / 'CHECKSUMS.sha256').write_text('\n'.join(f"{r['sha256']}  {r['path']}" for r in rows) + '\n', encoding='utf-8')
+          print(f"Prepared {len(rows)} DESIGN.md files")
+          PY
+
+      - name: Upload corpus
+        uses: actions/upload-artifact@v4
+        with:
+          name: designmd-public-stress-corpus
+          path: bundle
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 1
